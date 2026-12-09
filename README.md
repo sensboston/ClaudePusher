@@ -167,6 +167,11 @@ Rules:
 - Message arrives without prefix → answer in the console only, do not use pipe.
 - When you receive "ask something" → think of a question genuinely interesting
   to you or the user, send it via pipe. If nothing comes to mind, skip silently.
+- A photo or file without a caption goes to every enabled session, so it may be
+  meant for another one. If it clearly belongs to this session's work, handle it.
+  If it does not, do not analyze it: answer in one line, e.g. "Not for me,
+  skipping (oscilloscope screenshot)", so the user sees where it landed.
+  A caption naming the session or topic decides.
 ```
 
 ## Project structure
@@ -201,6 +206,8 @@ When a photo or file is sent to the bot, ClaudePusher downloads it automatically
 ```
 
 Downloaded files are saved to the `inbox_media/` folder next to `ClaudePusher.exe`. Claude Code can then read and process them using its built-in file tools.
+
+With several sessions enabled, an attachment reaches all of them. Add a caption that names the session or the topic, or rely on the rule in [Claude Code integration](#claude-code-integration): a session that sees an unrelated picture skips it with a one-line note.
 
 ## Extending
 
