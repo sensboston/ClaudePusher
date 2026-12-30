@@ -2,6 +2,7 @@
   "general": {
     "encoding": "CP1251  Cyrillic",
     "idle_threshold_minutes": 3,
+    "typing_delay_ms": 5,
     "start_with_windows": false,
     "enable_telegram": true,
     "enable_voice": false
@@ -13,11 +14,13 @@
     "question_interval_hours": 4
   },
   "voice": {
-    "api_key": "sk-...",
+    "stt_engine": "local",
+    "live_typing": true,
+    "api_key": "",
     "stt_model": "whisper-1",
     "language": "",
     "silence_rms": 0.005,
-    "silence_sec": 0.8,
+    "silence_sec": 1.0,
     "min_audio_sec": 0.5,
     "tts_voice": "en-US-BrianMultilingualNeural",
     "log_file": ""

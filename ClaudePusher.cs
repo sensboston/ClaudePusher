@@ -1,14 +1,14 @@
-// ClaudePusher 2.5 — unified Telegram + Voice interface for Claude Code.
+// ClaudePusher 2.6 — unified Telegram + Voice interface for Claude Code.
 //
 // Modules:
 //   Notify:   127.0.0.1 endpoint: a trusted local program raises an event code, a fixed line is injected
 //   Telegram: polls Telegram Bot API, injects messages into Claude Code, sends replies via pipe
-//   Voice:    mic (winmm.dll) → energy VAD → Whisper STT → "[V] text" injected into Claude
+//   Voice:    mic (winmm.dll) → energy VAD → STT (local, or OpenAI Whisper) → "[V] text" injected into Claude
 //             Named pipe "voicepusher" → Edge TTS (WebSocket) → waveOut playback
 //
 // Config: config.json (sectioned). Auto-migrates from v1.x flat format.
 //
-// Compile: compile.ps1  (requires VS2022 Roslyn csc + VoicePusher/mp3sharp_src)
+// Compile: compile.ps1  (requires VS2022 Roslyn csc + VoicePusher/mp3sharp_src + TinyAsr.NET next to this folder)
 
 using System;
 using System.Collections.Concurrent;
@@ -31,8 +31,8 @@ using System.Windows.Forms;
 using Microsoft.Win32;
 using MP3Sharp;
 
-[assembly: AssemblyVersion("2.5.0.0")]
-[assembly: AssemblyFileVersion("2.5.0.0")]
+[assembly: AssemblyVersion("2.6.0.0")]
+[assembly: AssemblyFileVersion("2.6.0.0")]
 [assembly: AssemblyProduct("ClaudePusher")]
 [assembly: AssemblyDescription("Telegram + Voice interface for Claude Code")]
 [assembly: AssemblyCopyright("(c) 2026 sensboston")]
@@ -48,11 +48,12 @@ class SettingsForm : Form
     const int CTRL_X = 128;
 
     ComboBox cbEncoding;
-    TrackBar trkIdle, trkRms, trkSilSec, trkBarge, trkMinSpeech;
+    TrackBar trkIdle, trkTyping, trkRms, trkSilSec, trkBarge, trkMinSpeech;
     Label    lblIdleVal, lblRmsVal, lblSilSecVal, lblBargeVal, lblMinSpeechVal;
-    CheckBox chkAutoStart, chkVoice, chkMicOnStart;
+    CheckBox chkAutoStart, chkVoice, chkMicOnStart, chkLiveTyping;
     TextBox  tbToken, tbChatId;
     TextBox  tbApiKey, tbSttModel;
+    ComboBox cbSttEngine, cbLanguage;
     ComboBox cbTtsVoice;
 
     // Edge voices that handle both Russian and English (multilingual) plus native Russian ones
@@ -73,6 +74,14 @@ class SettingsForm : Form
         new[] { "ru-RU-SvetlanaNeural",             "female, Russian only" },
     };
     Label    lblKeyStatus;
+
+    static readonly string[][] SttLanguages = {
+        new[] { "",   "Auto" },
+        new[] { "ru", "Russian" },
+        new[] { "en", "English" },
+    };
+
+    bool LocalSelected { get { return cbSttEngine.SelectedIndex == 0; } }
 
     public SettingsForm()
     {
@@ -125,16 +134,23 @@ class SettingsForm : Form
         tpG.Controls.AddRange(new Control[] { new Label { Text = "Inactivity alert:", Left = 12, Top = y + 3, Width = LBL_W }, trkIdle, lblIdleVal });
         y += 50;
 
+        // Time per character typed or erased in a console; raise it if characters get lost
+        trkTyping = new TrackBar { Minimum = 1, Maximum = 50, Value = Math.Max(1, Math.Min(50, ClaudePusher.typingDelay)), TickFrequency = 5, SmallChange = 1, Left = CTRL_X, Top = y, Width = 340, AutoSize = false, Height = 45 };
+        var lblTyping = new Label { Text = trkTyping.Value + " ms", Left = CTRL_X + 344, Top = y + 3, Width = 60 };
+        trkTyping.ValueChanged += (s, e) => lblTyping.Text = trkTyping.Value + " ms";
+        tpG.Controls.AddRange(new Control[] { new Label { Text = "Typing delay:", Left = 12, Top = y + 3, Width = LBL_W }, trkTyping, lblTyping });
+        y += 50;
+
         chkAutoStart = new CheckBox { Text = "Start with Windows", Checked = ClaudePusher.GetAutoStart(), Left = 12, Top = y, AutoSize = true };
         tpG.Controls.Add(chkAutoStart); y += 50;
 
-        bool hasKey = !string.IsNullOrEmpty(ClaudePusher.voiceApiKey);
-        chkVoice = new CheckBox { Text = "Enable Voice", Checked = ClaudePusher.enableVoice && hasKey, Enabled = hasKey, Left = 12, Top = y, AutoSize = true };
+        bool canVoice = ClaudePusher.VoiceConfigured;
+        chkVoice = new CheckBox { Text = "Enable Voice", Checked = ClaudePusher.enableVoice && canVoice, Enabled = canVoice, Left = 12, Top = y, AutoSize = true };
         tpG.Controls.Add(chkVoice); y += 50;
 
         chkMicOnStart = new CheckBox { Text = "Mic on at startup", Checked = ClaudePusher.micOnStart, Enabled = chkVoice.Checked, Left = 12, Top = y, AutoSize = true };
         tpG.Controls.Add(chkMicOnStart); y += 50;
-        // Mic option only makes sense with voice enabled (and Enable Voice itself requires an API key)
+        // Mic option only makes sense with voice enabled (and Enable Voice itself requires an API key if Whisper is used)
         chkVoice.CheckedChanged += (s, e) => chkMicOnStart.Enabled = chkVoice.Enabled && chkVoice.Checked;
         chkVoice.EnabledChanged += (s, e) => chkMicOnStart.Enabled = chkVoice.Enabled && chkVoice.Checked;
 
@@ -155,6 +171,20 @@ class SettingsForm : Form
         var tpV = new TabPage("Voice");
         y = 28;
 
+        // Speech recognition: engine and language
+        cbSttEngine = new ComboBox { DropDownStyle = ComboBoxStyle.DropDownList, Left = CTRL_X, Top = y, Width = 180 };
+        cbSttEngine.Items.AddRange(new object[] { "Local (offline)", "OpenAI Whisper" });
+        cbSttEngine.SelectedIndex = ClaudePusher.localStt ? 0 : 1;
+        cbLanguage = new ComboBox { DropDownStyle = ComboBoxStyle.DropDownList, Left = CTRL_X + 390 - 120, Top = y, Width = 120 };
+        foreach (var l in SttLanguages) cbLanguage.Items.Add(l[1]);
+        int langIdx = Array.FindIndex(SttLanguages, l => l[0] == ClaudePusher.language);
+        if (langIdx < 0) langIdx = cbLanguage.Items.Add(ClaudePusher.language);   // another code from config.json
+        cbLanguage.SelectedIndex = langIdx;
+        tpV.Controls.AddRange(new Control[] {
+            new Label { Text = "Recognition:", Left = 12, Top = y + 3, Width = LBL_W }, cbSttEngine,
+            new Label { Text = "Language:", Left = CTRL_X + 192, Top = y + 3, Width = 74 }, cbLanguage });
+        y += 50;
+
         // API key row: [textbox] [👁 outside, flush right] [gap] [Test]
         const int TRK_W = 390;
         const int BTN_TEST_W = 50;
@@ -173,7 +203,9 @@ class SettingsForm : Form
         y += 50;
 
         tbSttModel = new TextBox { Text = ClaudePusher.sttModel };
-        y = AddRow(tpV, y, "STT model:", tbSttModel, 100);
+        chkLiveTyping = new CheckBox { Text = "Type words while I speak", Checked = ClaudePusher.liveTyping, Left = CTRL_X + 192, Top = y + 2, AutoSize = true };
+        tpV.Controls.Add(chkLiveTyping);
+        y = AddRow(tpV, y, "Whisper model:", tbSttModel, 100);
 
         // Voice list is editable: any other Edge voice name can be typed in
         cbTtsVoice = new ComboBox { DropDownStyle = ComboBoxStyle.DropDown, Left = CTRL_X, Top = y, Width = TRK_W - BTN_TEST_W - 4 };
@@ -223,8 +255,16 @@ class SettingsForm : Form
         tpV.BackColor = SystemColors.Control;
         tabs.TabPages.Add(tpV);
 
-        // Enable chkVoice when API key is entered
-        tbApiKey.TextChanged += (s, e) => chkVoice.Enabled = !string.IsNullOrWhiteSpace(tbApiKey.Text);
+        // The key and the model name are for Whisper only; local recognition works without them
+        Action updateStt = () =>
+        {
+            tbApiKey.Enabled = btnTest.Enabled = btnEye.Enabled = tbSttModel.Enabled = !LocalSelected;
+            chkLiveTyping.Enabled = LocalSelected;
+            chkVoice.Enabled = LocalSelected || !string.IsNullOrWhiteSpace(tbApiKey.Text);
+        };
+        cbSttEngine.SelectedIndexChanged += (s, e) => updateStt();
+        tbApiKey.TextChanged             += (s, e) => updateStt();
+        updateStt();
 
         // Fix ItemSize after DPI scaling (ItemSize is not auto-scaled by WinForms)
         Load += (s, e) =>
@@ -304,10 +344,15 @@ class SettingsForm : Form
     {
         ClaudePusher.encoding      = cbEncoding.SelectedItem?.ToString() ?? ClaudePusher.encoding;
         ClaudePusher.idleThreshold = trkIdle.Value;
+        ClaudePusher.typingDelay   = trkTyping.Value;
         ClaudePusher.SetAutoStartSilent(chkAutoStart.Checked);
 
-        bool voiceChanged        = chkVoice.Checked != ClaudePusher.enableVoice;
-        ClaudePusher.enableVoice = chkVoice.Enabled && chkVoice.Checked;
+        bool voiceOn             = chkVoice.Enabled && chkVoice.Checked;
+        bool voiceChanged        = voiceOn != ClaudePusher.enableVoice;
+        ClaudePusher.enableVoice = voiceOn;
+        ClaudePusher.localStt    = LocalSelected;
+        ClaudePusher.liveTyping  = chkLiveTyping.Checked;
+        ClaudePusher.language    = cbLanguage.SelectedIndex < SttLanguages.Length ? SttLanguages[cbLanguage.SelectedIndex][0] : cbLanguage.Text;
         ClaudePusher.micOnStart  = chkMicOnStart.Checked;
         ClaudePusher.tgToken     = tbToken.Text.Trim();
         ClaudePusher.chatId      = tbChatId.Text.Trim();
@@ -323,6 +368,7 @@ class SettingsForm : Form
 
         if (voiceChanged)
             ClaudePusher.ApplyVoiceChange();
+        ClaudePusher.PrepareLocalStt();
     }
 }
 
@@ -354,6 +400,7 @@ static class ClaudePusher
     [DllImport("user32.dll")] static extern int  GetClassName(IntPtr hWnd, StringBuilder b, int n);
     [DllImport("user32.dll")] static extern bool ShowWindow(IntPtr h, int cmd);
     [DllImport("user32.dll")] static extern bool SetForegroundWindow(IntPtr h);
+    [DllImport("user32.dll")] static extern IntPtr GetForegroundWindow();
     [DllImport("user32.dll")] static extern uint GetWindowThreadProcessId(IntPtr hWnd, out uint pid);
 
     [DllImport("kernel32.dll")] static extern bool   FreeConsole();
@@ -363,6 +410,8 @@ static class ClaudePusher
     [DllImport("kernel32.dll", SetLastError = true, EntryPoint = "WriteConsoleInputW")]
     static extern bool WriteConsoleInput(IntPtr h, INPUT_RECORD[] buf, uint n, out uint written);
     [DllImport("kernel32.dll")] static extern bool   CloseHandle(IntPtr h);
+    [DllImport("winmm.dll")]    static extern uint   timeBeginPeriod(uint ms);
+    [DllImport("winmm.dll")]    static extern uint   timeEndPeriod(uint ms);
     [DllImport("kernel32.dll")] static extern IntPtr CreateToolhelp32Snapshot(uint flags, uint pid);
     [DllImport("kernel32.dll")] static extern bool   Process32First(IntPtr snap, ref PROCESSENTRY32 e);
     [DllImport("kernel32.dll")] static extern bool   Process32Next(IntPtr snap, ref PROCESSENTRY32 e);
@@ -370,6 +419,7 @@ static class ClaudePusher
     const int    SW_RESTORE     = 9;
     const ushort KEY_EVENT      = 0x0001;
     const ushort VK_RETURN      = 0x000D;
+    const ushort VK_BACK        = 0x0008;
     const uint   GENERIC_WRITE  = 0x40000000;
     const uint   FILE_SHARE_RW  = 0x00000003;
     const uint   OPEN_EXISTING  = 3;
@@ -438,11 +488,13 @@ static class ClaudePusher
 
     #region WinAPI — winmm (audio capture + playback)
 
-    [DllImport("winmm.dll")] static extern int waveInOpen(out IntPtr h, int dev, ref WAVEFORMATEX fmt, WaveInProc cb, IntPtr inst, int flags);
+    [DllImport("winmm.dll")] static extern int waveInOpen(out IntPtr h, int dev, ref WAVEFORMATEX fmt, IntPtr cb, IntPtr inst, int flags);
     [DllImport("winmm.dll")] static extern int waveInPrepareHeader(IntPtr h, ref WAVEHDR hdr, int sz);
     [DllImport("winmm.dll")] static extern int waveInAddBuffer(IntPtr h, ref WAVEHDR hdr, int sz);
     [DllImport("winmm.dll")] static extern int waveInStart(IntPtr h);
-    [DllImport("winmm.dll")] static extern int waveInStop(IntPtr h);
+    [DllImport("winmm.dll")] static extern int waveInReset(IntPtr h);
+    [DllImport("winmm.dll")] static extern int waveInGetNumDevs();
+    [DllImport("winmm.dll", CharSet = CharSet.Unicode)] static extern int waveInGetErrorTextW(int err, StringBuilder text, int size);
     [DllImport("winmm.dll")] static extern int waveInClose(IntPtr h);
     [DllImport("winmm.dll")] static extern int waveInUnprepareHeader(IntPtr h, ref WAVEHDR hdr, int sz);
 
@@ -453,9 +505,8 @@ static class ClaudePusher
     [DllImport("winmm.dll")] static extern int waveOutClose(IntPtr h);
     [DllImport("winmm.dll")] static extern int waveOutReset(IntPtr h);
 
-    delegate void WaveInProc(IntPtr h, int msg, IntPtr inst, ref WAVEHDR hdr, IntPtr p2);
-    const int MM_WIM_DATA       = 0x3C0;
-    const int CALLBACK_FUNCTION = 0x30000;
+    const int CALLBACK_EVENT = 0x50000;
+    const int WHDR_DONE      = 1;
 
     [StructLayout(LayoutKind.Sequential)]
     struct WAVEFORMATEX
@@ -546,6 +597,7 @@ static class ClaudePusher
     // General
     public static string encoding      = "CP1251  Cyrillic";
     public static int    idleThreshold = 3;
+    public static int    typingDelay   = 5;    // ms per character typed or erased in a console
     public static bool   enableTelegram = true;
     public static bool   enableVoice    = false;
     public static bool   micOnStart     = true;
@@ -555,16 +607,23 @@ static class ClaudePusher
     public static string chatId  = "";
 
     // Voice
+    public static bool   localStt    = true;     // false: OpenAI Whisper
+    public static bool   liveTyping  = true;     // local only: words appear in the console while they are spoken
     public static string voiceApiKey = "";
     public static string sttModel    = "whisper-1";
     public static string language    = "";
     public static float  silenceRms  = 0.005f;
     public static float  bargeInRms  = 0.025f;   // voice level that interrupts TTS; 0 = disabled
     public static float  minSpeechRms = 0.03f;   // phrases with a quieter peak are ignored; 0 = disabled
-    public static float  silenceSec  = 0.8f;
+    public static float  silenceSec  = 1.0f;
     public static float  minAudioSec = 0.5f;
     public static string ttsVoice    = "en-US-BrianMultilingualNeural";
     public static string logFile     = "";
+
+    public static bool VoiceConfigured
+    {
+        get { return localStt || !string.IsNullOrEmpty(voiceApiKey); }
+    }
 
     static bool LoadConfig()
     {
@@ -596,6 +655,7 @@ static class ClaudePusher
             {
                 if (general.ContainsKey("encoding"))              ApplyEncoding(general["encoding"].ToString());
                 if (general.ContainsKey("idle_threshold_minutes")) idleThreshold  = Convert.ToInt32(general["idle_threshold_minutes"]);
+                if (general.ContainsKey("typing_delay_ms"))        typingDelay    = Math.Max(1, Math.Min(100, Convert.ToInt32(general["typing_delay_ms"])));
                 if (general.ContainsKey("enable_telegram"))        enableTelegram = Convert.ToBoolean(general["enable_telegram"]);
                 if (general.ContainsKey("enable_voice"))           enableVoice    = Convert.ToBoolean(general["enable_voice"]);
                 if (general.ContainsKey("mic_on_start"))           micOnStart     = Convert.ToBoolean(general["mic_on_start"]);
@@ -610,6 +670,10 @@ static class ClaudePusher
                 if (voice.ContainsKey("api_key"))      voiceApiKey = voice["api_key"].ToString();
                 if (voice.ContainsKey("stt_model"))    sttModel    = voice["stt_model"].ToString();
                 if (voice.ContainsKey("language"))     language    = voice["language"].ToString();
+                // Configs older than 2.6 have no engine: local, unless a language it doesn't know is set
+                if (voice.ContainsKey("stt_engine"))   localStt    = voice["stt_engine"].ToString() != "whisper";
+                else                                   localStt    = Array.IndexOf(new[] { "", "ru", "en", "uk" }, language) >= 0;
+                if (voice.ContainsKey("live_typing"))  liveTyping  = Convert.ToBoolean(voice["live_typing"]);
                 if (voice.ContainsKey("silence_rms"))  float.TryParse(voice["silence_rms"].ToString(), out silenceRms);
                 if (voice.ContainsKey("barge_in_rms")) float.TryParse(voice["barge_in_rms"].ToString(), out bargeInRms);
                 if (voice.ContainsKey("min_speech_rms")) float.TryParse(voice["min_speech_rms"].ToString(), out minSpeechRms);
@@ -627,7 +691,7 @@ static class ClaudePusher
             LoadNotifyConfig();
 
             if (enableTelegram) return !string.IsNullOrEmpty(tgToken) && !string.IsNullOrEmpty(chatId);
-            if (enableVoice)    return !string.IsNullOrEmpty(voiceApiKey);
+            if (enableVoice)    return VoiceConfigured;
             return true;
         }
         catch { return false; }
@@ -653,6 +717,7 @@ static class ClaudePusher
                     {
                         { "encoding",               encoding      },
                         { "idle_threshold_minutes", idleThreshold },
+                        { "typing_delay_ms",        typingDelay   },
                         { "start_with_windows",     GetAutoStart() },
                         { "enable_telegram",        enableTelegram },
                         { "enable_voice",           enableVoice    },
@@ -667,6 +732,8 @@ static class ClaudePusher
                 },
                 { "voice", new Dictionary<string, object>
                     {
+                        { "stt_engine",   localStt ? "local" : "whisper" },
+                        { "live_typing",  liveTyping  },
                         { "api_key",      voiceApiKey },
                         { "stt_model",    sttModel    },
                         { "language",     language    },
@@ -795,51 +862,75 @@ static class ClaudePusher
 
     static readonly object injectLock = new object();
 
+    static bool IsEnabledWindow(IntPtr hwnd)
+    {
+        lock (winLock) return !disabledWindows.Contains(hwnd);
+    }
+
     static void InjectToClaude(string text)
     {
         lock (injectLock)
         {
+            EraseLive(typing);   // else the Enter before the text would send an unfinished phrase
             foreach (var pair in cachedWindows)
-            {
-                bool disabled;
-                lock (winLock) disabled = disabledWindows.Contains(pair.Key);
-                if (!disabled) PostText(pair.Key, text);
-            }
+                if (IsEnabledWindow(pair.Key)) PostText(pair.Key, text);
         }
     }
 
     static void PostText(IntPtr hwnd, string text)
+    {
+        TypeKeys(hwnd, "", EmojiToText(text), true);
+    }
+
+    // Makes the input line, where `typed` has been typed before, read `text`; submit: sends it
+    static bool TypeKeys(IntPtr hwnd, string typed, string text, bool submit)
     {
         try
         {
             uint pid;
             GetWindowThreadProcessId(hwnd, out pid);
             FreeConsole();
-            if (!AttachConsole(pid)) return;
+            if (!AttachConsole(pid)) return false;
 
             IntPtr hConIn = CreateFile("CONIN$", GENERIC_WRITE, FILE_SHARE_RW,
                 IntPtr.Zero, OPEN_EXISTING, 0, IntPtr.Zero);
-            if (hConIn == new IntPtr(-1)) { FreeConsole(); return; }
+            if (hConIn == new IntPtr(-1)) { FreeConsole(); return false; }
 
+            timeBeginPeriod(1);   // else Sleep takes at least ~15 ms
             try
             {
-                WriteKey(hConIn, '\r', VK_RETURN);
-                Thread.Sleep(150);
-                foreach (char c in EmojiToText(text))
+                if (typed == "")
                 {
-                    WriteKey(hConIn, c, 0);
-                    Thread.Sleep(30);
+                    WriteKey(hConIn, '\r', VK_RETURN);
+                    Thread.Sleep(150);
                 }
-                Thread.Sleep(50);
-                WriteKey(hConIn, '\r', VK_RETURN);
+                int same = 0;
+                while (same < typed.Length && same < text.Length && typed[same] == text[same]) same++;
+                for (int i = same; i < typed.Length; i++)
+                {
+                    WriteKey(hConIn, '\b', VK_BACK);
+                    Thread.Sleep(typingDelay);
+                }
+                for (int i = same; i < text.Length; i++)
+                {
+                    WriteKey(hConIn, text[i], 0);
+                    Thread.Sleep(typingDelay);
+                }
+                if (submit)
+                {
+                    Thread.Sleep(50);
+                    WriteKey(hConIn, '\r', VK_RETURN);
+                }
+                return true;
             }
             finally
             {
+                timeEndPeriod(1);
                 CloseHandle(hConIn);
                 FreeConsole();
             }
         }
-        catch { }
+        catch { return false; }
     }
 
     static void WriteKey(IntPtr hConIn, char c, ushort vk)
@@ -1245,19 +1336,18 @@ static class ClaudePusher
 
     const int SAMPLE_RATE = 16000;
     const int BUF_SAMPLES = 4096;
-    const int NUM_BUFS    = 2;
+    const int NUM_BUFS    = 4;
 
-    static IntPtr     hWaveIn;
-    static WAVEHDR[]  waveHeaders  = new WAVEHDR[NUM_BUFS];
-    static GCHandle   headersPin;
-    static GCHandle[] bufHandles   = new GCHandle[NUM_BUFS];
-    static byte[][]   rawBufs      = new byte[NUM_BUFS][];
-    static WaveInProc waveProc;
+    static int        micDevice = -1;    // WAVE_MAPPER: the default recording device
+    static volatile MicCapture mic;      // null when the microphone is off
+    static readonly object micLock = new object();
 
     static readonly List<short> audioBuf   = new List<short>();
     static float    silentAccum  = 0f;
     static float    segmentPeak  = 0f;   // loudest chunk of the phrase being recorded
     static bool     isRecording  = false;
+    static int      segment      = 0;    // number of the phrase being recorded
+    static int      finalsPending = 0;   // phrases recorded but not sent yet
     static readonly object audioLock = new object();
     static bool     voicePipeStarted = false;
     static bool     micActive    = false;  // mic on/off state
@@ -1286,6 +1376,12 @@ static class ClaudePusher
         return Math.Max(bargeInRms, echo * 2f);
     }
 
+    // A phrase as loud as speech to us is being recorded, not just some noise
+    static bool UserTalking()
+    {
+        lock (audioLock) return isRecording && segmentPeak >= Math.Max(0.02f, Math.Max(minSpeechRms, bargeInRms));
+    }
+
     static void LearnEcho(string voice)
     {
         float[] v;
@@ -1310,61 +1406,170 @@ static class ClaudePusher
         lock (echoLevels) return new Dictionary<string, float>(echoLevels);
     }
 
-    static void StartMic()
+    // One recording session. The device is served and closed by its own thread: waveIn functions may not be called
+    // from a waveIn callback, and a driver that hangs while closing must not hold up the caller
+    class MicCapture
     {
-        var fmt = new WAVEFORMATEX
-        {
-            wFormatTag      = 1,
-            nChannels       = 1,
-            nSamplesPerSec  = SAMPLE_RATE,
-            nAvgBytesPerSec = SAMPLE_RATE * 2,
-            nBlockAlign     = 2,
-            wBitsPerSample  = 16,
-            cbSize          = 0
-        };
-        waveProc = OnWaveData;
-        waveInOpen(out hWaveIn, -1, ref fmt, waveProc, IntPtr.Zero, CALLBACK_FUNCTION);
+        readonly AutoResetEvent ready = new AutoResetEvent(false);
+        readonly WAVEHDR[]  headers = new WAVEHDR[NUM_BUFS];
+        readonly GCHandle[] pins    = new GCHandle[NUM_BUFS + 1];
+        IntPtr hWaveIn;
+        Thread thread;
+        volatile bool stopping;
 
-        headersPin = GCHandle.Alloc(waveHeaders, GCHandleType.Pinned);
-        for (int i = 0; i < NUM_BUFS; i++)
+        // Opens the device; returns null or the reason why it can't be used
+        public string Open(int device)
         {
-            rawBufs[i]    = new byte[BUF_SAMPLES * 2];
-            bufHandles[i] = GCHandle.Alloc(rawBufs[i], GCHandleType.Pinned);
-            waveHeaders[i] = new WAVEHDR
+            var fmt = new WAVEFORMATEX
             {
-                lpData         = bufHandles[i].AddrOfPinnedObject(),
-                dwBufferLength = BUF_SAMPLES * 2
+                wFormatTag      = 1,
+                nChannels       = 1,
+                nSamplesPerSec  = SAMPLE_RATE,
+                nAvgBytesPerSec = SAMPLE_RATE * 2,
+                nBlockAlign     = 2,
+                wBitsPerSample  = 16,
+                cbSize          = 0
             };
-            waveInPrepareHeader(hWaveIn, ref waveHeaders[i], Marshal.SizeOf(waveHeaders[i]));
-            waveInAddBuffer(hWaveIn, ref waveHeaders[i], Marshal.SizeOf(waveHeaders[i]));
+            int err = waveInOpen(out hWaveIn, device, ref fmt, ready.SafeWaitHandle.DangerousGetHandle(), IntPtr.Zero, CALLBACK_EVENT);
+            if (err != 0)
+            {
+                ready.Dispose();
+                return ErrorText(err);
+            }
+
+            int size = Marshal.SizeOf(typeof(WAVEHDR));
+            pins[NUM_BUFS] = GCHandle.Alloc(headers, GCHandleType.Pinned);
+            for (int i = 0; i < NUM_BUFS && err == 0; i++)
+            {
+                pins[i]    = GCHandle.Alloc(new byte[BUF_SAMPLES * 2], GCHandleType.Pinned);
+                headers[i] = new WAVEHDR { lpData = pins[i].AddrOfPinnedObject(), dwBufferLength = BUF_SAMPLES * 2 };
+                err = waveInPrepareHeader(hWaveIn, ref headers[i], size);
+                if (err == 0) err = waveInAddBuffer(hWaveIn, ref headers[i], size);
+            }
+            if (err == 0) err = waveInStart(hWaveIn);
+            if (err != 0)
+            {
+                Close();
+                return ErrorText(err);
+            }
+            return null;
         }
-        waveInStart(hWaveIn);
+
+        public void Start()
+        {
+            thread = new Thread(Loop) { IsBackground = true, Priority = ThreadPriority.AboveNormal };
+            thread.Start();
+        }
+
+        // Returns at once; the thread closes the device
+        public void Stop()
+        {
+            stopping = true;
+            try { ready.Set(); } catch (ObjectDisposedException) { }
+        }
+
+        public void Wait(int ms)
+        {
+            thread.Join(ms);
+        }
+
+        void Loop()
+        {
+            int next = 0, size = Marshal.SizeOf(typeof(WAVEHDR));
+            while (!stopping)
+            {
+                ready.WaitOne(1000);
+                while (!stopping && (Volatile.Read(ref headers[next].dwFlags) & WHDR_DONE) != 0)
+                {
+                    var chunk = new short[headers[next].dwBytesRecorded / 2];
+                    Marshal.Copy(headers[next].lpData, chunk, 0, chunk.Length);
+                    int err = waveInAddBuffer(hWaveIn, ref headers[next], size);
+                    if (err != 0)
+                    {
+                        LogVoice("[ERROR] mic: " + ErrorText(err));
+                        stopping = true;
+                    }
+                    next = (next + 1) % NUM_BUFS;
+                    OnAudio(this, chunk);
+                }
+            }
+            Close();
+        }
+
+        void Close()
+        {
+            int size = Marshal.SizeOf(typeof(WAVEHDR));
+            waveInReset(hWaveIn);
+            for (int i = 0; i < NUM_BUFS; i++) waveInUnprepareHeader(hWaveIn, ref headers[i], size);
+            if (waveInClose(hWaveIn) != 0) return;      // the driver may still write to the buffers: leave them
+            foreach (var pin in pins) if (pin.IsAllocated) pin.Free();
+            ready.Dispose();
+        }
+
+        static string ErrorText(int err)
+        {
+            if (waveInGetNumDevs() == 0) return "No microphone found";
+            var text = new StringBuilder(256);
+            return waveInGetErrorTextW(err, text, text.Capacity) == 0 && text.Length > 0 ? text.ToString() : "Error " + err;
+        }
     }
 
-    static void StopMic()
+    // Turns the microphone on or off; false: it can't be turned on (the user is told why) and stays off
+    static bool SetMic(bool on)
     {
-        waveInStop(hWaveIn);
-        waveInClose(hWaveIn);
-        if (headersPin.IsAllocated) headersPin.Free();
-        foreach (var h in bufHandles) if (h.IsAllocated) h.Free();
+        string error = null;
+        lock (micLock)
+        {
+            if (on == micActive) return true;
+            if (on)
+            {
+                var m = new MicCapture();
+                error = m.Open(micDevice);
+                if (error == null)
+                {
+                    mic       = m;
+                    micActive = true;
+                    m.Start();
+                }
+            }
+            else
+            {
+                var m = mic;
+                micActive = false;
+                mic       = null;
+                m.Stop();
+                // An unfinished phrase would keep TTS waiting for its end and stick to the next one
+                lock (audioLock)
+                {
+                    audioBuf.Clear();
+                    silentAccum = 0f;
+                    segmentPeak = 0f;
+                    isRecording = false;
+                }
+            }
+        }
+        if (error != null)
+        {
+            LogVoice("[ERROR] mic: " + error);
+            ShowError("Microphone is not turned on", error);
+            return false;
+        }
+        UpdateTrayText(GetTrayText());
+        return true;
     }
 
-    static void OnWaveData(IntPtr hWi, int msg, IntPtr inst, ref WAVEHDR hdr, IntPtr p2)
+    static void OnAudio(MicCapture source, short[] chunk)
     {
         try
         {
-            if (msg != MM_WIM_DATA) return;
-
-            int    samples = hdr.dwBytesRecorded / 2;
-            var    chunk   = new short[samples];
-            Marshal.Copy(hdr.lpData, chunk, 0, samples);
-            waveInAddBuffer(hWi, ref hdr, Marshal.SizeOf(hdr));
-
-            if (!micActive || samples == 0) return;
+            int samples = chunk.Length;
+            if (source != mic || samples == 0) return;
 
             double sum = 0;
             foreach (var s in chunk) sum += (double)s * s;
             float rms = (float)Math.Sqrt(sum / samples) / 32768f;
+
+            if (isSpeaking && !ttsAbort && UserTalking()) ttsAbort = true;   // began over the user: the recording goes on
 
             if (isSpeaking && !ttsAbort)
             {
@@ -1385,9 +1590,11 @@ static class ClaudePusher
                 LogVoice("[TTS] " + DateTime.Now.ToString("HH:mm:ss.fff") + " barge-in");
                 lock (audioLock)
                 {
+                    if (source != mic) return;      // turned off meanwhile
                     audioBuf.Clear();
                     foreach (var pre in bargeInPre) audioBuf.AddRange(pre);
                     isRecording = true;
+                    segment++;
                     silentAccum = 0f;
                     segmentPeak = 0f;
                 }
@@ -1398,9 +1605,10 @@ static class ClaudePusher
             float chunkSec = samples / (float)SAMPLE_RATE;
             lock (audioLock)
             {
+                if (source != mic) return;
                 if (rms > silenceRms)
                 {
-                    if (!isRecording) segmentPeak = 0f;
+                    if (!isRecording) { segmentPeak = 0f; segment++; }
                     isRecording = true;
                     silentAccum = 0f;
                     segmentPeak = Math.Max(segmentPeak, rms);
@@ -1423,7 +1631,9 @@ static class ClaudePusher
                         else if (dur >= minAudioSec)
                         {
                             LogVoice(string.Format("[SPEECH] {0:F1} s, peak {1:F4}", dur, segmentPeak));
-                            new Thread(() => Transcribe(audio)) { IsBackground = true }.Start();
+                            int number = segment;
+                            Interlocked.Increment(ref finalsPending);
+                            new Thread(() => Transcribe(audio, number)) { IsBackground = true }.Start();
                         }
                     }
                 }
@@ -1434,112 +1644,375 @@ static class ClaudePusher
 
     static void ToggleMic()
     {
-        micActive = !micActive;
-        if (micActive)
+        bool on = !micActive;
+        if (!SetMic(on)) return;
+        new Thread(() => InjectToClaude(on ? "[VP] mic on" : "[VP] mic off")) { IsBackground = true }.Start();
+    }
+
+    #endregion
+
+    #region Voice module — STT
+
+    static void Transcribe(short[] audio, int number)
+    {
+        UpdateTrayText("CP | transcribing...");
+        LivePhrase phrase = null;
+        try
         {
-            StartMic();
-            UpdateTrayText(GetTrayText());
-            new Thread(() => InjectToClaude("[VP] mic on")) { IsBackground = true }.Start();
+            bool local = localStt;
+            var  sw    = Stopwatch.StartNew();
+            string text = local ? TranscribeLocal(audio, number, out phrase) : TranscribeWhisper(audio);
+            LogVoice(string.Format("[STT] {0}, {1} ms{2}", local ? "local" : "whisper", sw.ElapsedMilliseconds, text == "" ? ", no text" : ""));
+            if (text == "" || (local ? IsLocalNoise(text) : IsWhisperNoise(text))) return;
+
+            if (IsTtsEcho(text)) { LogVoice("[ECHO] dropped: " + text); return; }
+
+            LogVoice(text);
+            SendPhrase(phrase, VOICE_PREFIX + text);
+            phrase = null;
         }
-        else
+        catch (Exception ex)
         {
-            StopMic();
+            string err = "STT: " + ex.Message;
+            LogVoice("[ERROR] " + err);
+            UpdateTrayText("CP | " + err.Substring(0, Math.Min(60, err.Length)));
+            Thread.Sleep(3000);
+        }
+        finally
+        {
+            if (phrase != null) lock (injectLock) EraseLive(phrase);   // noise, echo or an error after all
+            Interlocked.Decrement(ref finalsPending);
             UpdateTrayText(GetTrayText());
-            new Thread(() => InjectToClaude("[VP] mic off")) { IsBackground = true }.Start();
         }
     }
 
     #endregion
 
-    #region Voice module — STT (Whisper)
+    #region Voice module — local STT (TinyAsr.NET)
 
-    static void Transcribe(short[] audio)
+    const int LEAD_SILENCE = SAMPLE_RATE / 2;   // a phrase starts right at the voice; without a pause before it "Да" gets lost
+
+    static readonly object recognizerLock = new object();   // one recognition at a time: each uses several cores
+    static TinyAsr.Recognizer recognizer;
+
+    // Loads the model in advance, so that the first phrase doesn't wait for it; frees it when not needed
+    public static void PrepareLocalStt()
     {
-        UpdateTrayText("CP | transcribing...");
-        try
+        new Thread(() =>
         {
-            byte[] wav      = ToWavBytes(audio);
-            string boundary = "----CPBoundary" + Guid.NewGuid().ToString("N");
-            var    body     = new MemoryStream();
-            Action<string> ws  = s => { var b = Encoding.ASCII.GetBytes(s); body.Write(b, 0, b.Length); };
-            Action<string> wsu = s => { var b = Encoding.UTF8.GetBytes(s);  body.Write(b, 0, b.Length); };
-
-            ws("--" + boundary + "\r\n");
-            ws("Content-Disposition: form-data; name=\"model\"\r\n\r\n");
-            ws(sttModel + "\r\n");
-            if (!string.IsNullOrEmpty(language))
+            try
             {
-                ws("--" + boundary + "\r\n");
-                ws("Content-Disposition: form-data; name=\"language\"\r\n\r\n");
-                ws(language + "\r\n");
+                lock (recognizerLock)
+                    if (enableVoice && localStt) GetRecognizer();
+                    else recognizer = null;
             }
-            ws("--" + boundary + "\r\n");
-            ws("Content-Disposition: form-data; name=\"response_format\"\r\n\r\n");
-            ws("verbose_json\r\n");
-            ws("--" + boundary + "\r\n");
-            ws("Content-Disposition: form-data; name=\"file\"; filename=\"audio.wav\"\r\n");
-            ws("Content-Type: audio/wav\r\n\r\n");
-            body.Write(wav, 0, wav.Length);
-            ws("\r\n--" + boundary + "--\r\n");
+            catch (Exception ex) { LogVoice("[ERROR] STT model: " + ex.Message); }   // shown in the tray at the first phrase
+        }) { IsBackground = true }.Start();
+    }
 
-            byte[] bodyBytes = body.ToArray();
-            var    req = (HttpWebRequest)WebRequest.Create("https://api.openai.com/v1/audio/transcriptions");
-            req.Method        = "POST";
-            req.ContentType   = "multipart/form-data; boundary=" + boundary;
-            req.Headers.Add("Authorization", "Bearer " + voiceApiKey);
-            req.ContentLength = bodyBytes.Length;
-            req.Timeout       = 15000;
-            using (var s = req.GetRequestStream()) s.Write(bodyBytes, 0, bodyBytes.Length);
+    static TinyAsr.Recognizer GetRecognizer()
+    {
+        if (recognizer == null)
+        {
+            var sw = Stopwatch.StartNew();
+            recognizer = new TinyAsr.Recognizer(ReadResource("stt_model"), ReadResource("stt_vad"));
+            LogVoice(string.Format("[STT] model loaded in {0} ms", sw.ElapsedMilliseconds));
+        }
+        return recognizer;
+    }
 
-            using (var resp = (HttpWebResponse)req.GetResponse())
-            using (var sr   = new StreamReader(resp.GetResponseStream()))
+    static byte[] ReadResource(string name)
+    {
+        using (var s = Assembly.GetExecutingAssembly().GetManifestResourceStream(name))
+        {
+            if (s == null) throw new FileNotFoundException("built without " + name);
+            using (var ms = new MemoryStream((int)s.Length))
             {
-                var raw  = sr.ReadToEnd();
-                var dict = json.Deserialize<Dictionary<string, object>>(raw);
-                if (!dict.ContainsKey("text")) return;
-                var text = dict["text"].ToString().Trim();
-                if (string.IsNullOrEmpty(text)) return;
+                s.CopyTo(ms);
+                return ms.ToArray();
+            }
+        }
+    }
 
-                // Filter hallucinations via no_speech_prob
-                if (dict.ContainsKey("segments"))
+    static string TranscribeLocal(short[] audio, int number, out LivePhrase phrase)
+    {
+        lock (recognizerLock)
+        {
+            phrase = live != null && live.Number == number ? live : new LivePhrase(GetRecognizer(), number);
+            if (phrase == live) live = null;
+            phrase.Push(audio, phrase.Samples, audio.Length - phrase.Samples);
+            return phrase.Finish();
+        }
+    }
+
+    static bool IsLocalNoise(string text)
+    {
+        if (!text.Any(char.IsLetterOrDigit)) return true;
+        string lower = text.ToLowerInvariant().Trim('.', ',', '!', '?', '…', ' ');
+        return Array.IndexOf(new[] { "uh","um","hmm","hm","mm","ah","oh","э","эм","хм","м","мм","а","о" }, lower) >= 0;
+    }
+
+    #endregion
+
+    #region Voice module — typing while speaking
+
+    const string VOICE_PREFIX = "[V] ";
+    const double LIVE_PERIOD  = 1.0;    // seconds between drafts
+
+    static LivePhrase live;             // the phrase being spoken; guarded by recognizerLock
+    static LivePhrase typing;           // the one with unsent text in a console; guarded by injectLock
+
+    // Recognition of one phrase while it is being recorded. Finished sentences are final;
+    // the open one is recognized again from its start for each draft.
+    class LivePhrase
+    {
+        public readonly int Number;
+        public int    Samples;          // of the recording taken so far
+        public string Typed = "";       // what is in the input line of Window now
+        public IntPtr Window;
+
+        readonly TinyAsr.Recognizer    recognizer;
+        readonly TinyAsr.Transcription transcription;
+        readonly List<string> words = new List<string>();   // final
+        readonly List<float>  audio = new List<float>();
+        readonly string among;
+        int      open;                                      // where the audio after the final words starts
+        string[] draft = new string[0];
+
+        public LivePhrase(TinyAsr.Recognizer recognizer, int number)
+        {
+            Number = number;
+            this.recognizer = recognizer;
+            among = string.IsNullOrEmpty(language) ? "ru,en" : language;
+            transcription = new TinyAsr.Transcription(recognizer, among);
+            Push(new short[LEAD_SILENCE], 0, LEAD_SILENCE);
+            Samples = 0;
+        }
+
+        public void Push(short[] samples, int offset, int count)
+        {
+            var x = new float[count];
+            for (int i = 0; i < count; i++) x[i] = samples[offset + i] / 32768f;
+            transcription.Push(x, 0, count);
+            audio.AddRange(x);
+            Samples += count;
+        }
+
+        void ReadFinal()
+        {
+            foreach (var w in transcription.ReadAll())
+            {
+                words.Add(w.Text);
+                open = Math.Min(audio.Count, (int)((w.End + 0.08) * SAMPLE_RATE));
+            }
+        }
+
+        // The words that are not likely to change: the final ones and those two drafts in a row agree on, but the last
+        public string Stable()
+        {
+            ReadFinal();
+            var x = new float[LEAD_SILENCE + audio.Count - open];
+            audio.CopyTo(open, x, LEAD_SILENCE, audio.Count - open);
+            string rest = recognizer.Transcribe(x, among, 1);
+            var now = words.Concat(rest.Split(new[] { ' ' }, StringSplitOptions.RemoveEmptyEntries)).ToArray();
+            int same = 0;
+            while (same < now.Length - 1 && same < draft.Length && now[same] == draft[same]) same++;
+            draft = now;
+            return string.Join(" ", now.Take(Math.Max(same, words.Count)));
+        }
+
+        public string Finish()
+        {
+            transcription.Finish();
+            ReadFinal();
+            return string.Join(" ", words);
+        }
+    }
+
+    static void LiveLoop()
+    {
+        var  clock = Stopwatch.StartNew();
+        double next = 0;
+        while (true)
+        {
+            Thread.Sleep(100);
+            try
+            {
+                bool on = localStt && liveTyping && micActive;
+                if (on && (clock.Elapsed.TotalSeconds < next || finalsPending > 0)) continue;
+                lock (recognizerLock)
                 {
-                    var segs = dict["segments"] as System.Collections.ArrayList;
-                    if (segs != null && segs.Count > 0)
+                    if (!on)
                     {
-                        double total = 0;
-                        foreach (Dictionary<string, object> seg in segs)
-                            if (seg.ContainsKey("no_speech_prob"))
-                                total += Convert.ToDouble(seg["no_speech_prob"]);
-                        if (total / segs.Count > 0.4) return;
+                        if (live != null) lock (injectLock) EraseLive(live);
+                        continue;
                     }
+                    double start = clock.Elapsed.TotalSeconds;
+                    if (!Draft()) continue;
+                    double cost = clock.Elapsed.TotalSeconds - start;
+                    next = start + Math.Max(LIVE_PERIOD, cost * 1.3);   // leaves the processor some rest
                 }
-
-                int letters = 0;
-                foreach (char c in text) if (char.IsLetter(c)) letters++;
-                if (letters < 3) return;
-
-                string lower = text.ToLowerInvariant().Trim('.', '!', '?', ' ');
-                foreach (string h in new[] { "thank you","thanks","bye","goodbye","see you","you","okay","ok",
-                    "subtitles by the amara.org community","beep","silence","uh","um","hmm","mm","ah","oh" })
-                    if (lower == h || lower.StartsWith("thank you from")) return;
-
-                if (IsTtsEcho(text)) { LogVoice("[ECHO] dropped: " + text); return; }
-
-                if (!string.IsNullOrEmpty(logFile))
-                    try { File.AppendAllText(logFile, text + "\n", Encoding.UTF8); } catch { }
-
-                InjectToClaude("[V] " + text);
+            }
+            catch (Exception ex)
+            {
+                LogVoice("[ERROR] live: " + ex.Message);
+                Thread.Sleep(3000);
             }
         }
-        catch (Exception ex)
+    }
+
+    // One draft of the phrase being spoken; false: nothing new to recognize
+    static bool Draft()
+    {
+        var r = GetRecognizer();      // before the lock: loading must not hold up the microphone
+        short[] fresh;
+        LivePhrase old = null;
+        lock (audioLock)
         {
-            string err = "STT: " + ex.Message;
-            if (!string.IsNullOrEmpty(logFile))
-                try { File.AppendAllText(logFile, "[ERROR] " + err + "\n", Encoding.UTF8); } catch { }
-            UpdateTrayText("CP | " + err.Substring(0, Math.Min(60, err.Length)));
-            Thread.Sleep(3000);
+            if (!isRecording || finalsPending > 0) return false;
+            if (silentAccum > 0) return false;    // perhaps the end: a draft now would only delay the final text
+            if (minSpeechRms > 0 && segmentPeak < minSpeechRms) return false;   // may be somebody in another room
+            int taken = live != null && live.Number == segment ? live.Samples : 0;
+            if (audioBuf.Count - taken < SAMPLE_RATE / 2 || audioBuf.Count < SAMPLE_RATE) return false;
+            if (live == null || live.Number != segment)
+            {
+                old  = live;
+                live = null;
+            }
+            fresh = audioBuf.GetRange(taken, audioBuf.Count - taken).ToArray();
+            if (live == null) live = new LivePhrase(r, segment);
         }
-        finally { UpdateTrayText(GetTrayText()); }
+        if (old != null) lock (injectLock) EraseLive(old);
+
+        live.Push(fresh, 0, fresh.Length);
+        string text = live.Stable();
+        if (text == "" || IsLocalNoise(text) || IsTtsEcho(text)) return true;
+
+        lock (injectLock)
+        {
+            if (live.Typed == "") live.Window = LiveWindow();
+            if (live.Window == IntPtr.Zero) return true;
+            string line = VOICE_PREFIX + text;
+            if (!TypeKeys(live.Window, live.Typed, line, false)) return true;
+            live.Typed = line;
+            typing = live;
+        }
+        return true;
+    }
+
+    // Drafts go to one console: the active one if it is a session that gets messages, else the first such session
+    static IntPtr LiveWindow()
+    {
+        var enabled = cachedWindows.Select(w => w.Key).Where(IsEnabledWindow).ToList();
+        IntPtr active = GetForegroundWindow();
+        return enabled.Contains(active) ? active : enabled.FirstOrDefault();
+    }
+
+    // Under injectLock
+    static void EraseLive(LivePhrase phrase)
+    {
+        if (phrase == null) return;
+        if (phrase.Typed != "") TypeKeys(phrase.Window, phrase.Typed, "", false);
+        phrase.Typed = "";
+        if (typing == phrase) typing = null;
+    }
+
+    // Completes and sends the line begun by the drafts; the other sessions get the whole phrase
+    static void SendPhrase(LivePhrase phrase, string text)
+    {
+        lock (injectLock)
+        {
+            IntPtr done = IntPtr.Zero;
+            if (phrase != null && phrase.Typed != "")
+            {
+                if (IsEnabledWindow(phrase.Window))
+                {
+                    if (TypeKeys(phrase.Window, phrase.Typed, text, true)) done = phrase.Window;
+                    phrase.Typed = "";
+                    if (typing == phrase) typing = null;
+                }
+                else EraseLive(phrase);
+            }
+            EraseLive(typing);
+            foreach (var pair in cachedWindows)
+                if (pair.Key != done && IsEnabledWindow(pair.Key)) PostText(pair.Key, text);
+        }
+    }
+
+    #endregion
+
+    #region Voice module — Whisper STT
+
+    static string TranscribeWhisper(short[] audio)
+    {
+        byte[] wav      = ToWavBytes(audio);
+        string boundary = "----CPBoundary" + Guid.NewGuid().ToString("N");
+        var    body     = new MemoryStream();
+        Action<string> ws  = s => { var b = Encoding.ASCII.GetBytes(s); body.Write(b, 0, b.Length); };
+        Action<string> wsu = s => { var b = Encoding.UTF8.GetBytes(s);  body.Write(b, 0, b.Length); };
+
+        ws("--" + boundary + "\r\n");
+        ws("Content-Disposition: form-data; name=\"model\"\r\n\r\n");
+        ws(sttModel + "\r\n");
+        if (!string.IsNullOrEmpty(language))
+        {
+            ws("--" + boundary + "\r\n");
+            ws("Content-Disposition: form-data; name=\"language\"\r\n\r\n");
+            ws(language + "\r\n");
+        }
+        ws("--" + boundary + "\r\n");
+        ws("Content-Disposition: form-data; name=\"response_format\"\r\n\r\n");
+        ws("verbose_json\r\n");
+        ws("--" + boundary + "\r\n");
+        ws("Content-Disposition: form-data; name=\"file\"; filename=\"audio.wav\"\r\n");
+        ws("Content-Type: audio/wav\r\n\r\n");
+        body.Write(wav, 0, wav.Length);
+        ws("\r\n--" + boundary + "--\r\n");
+
+        byte[] bodyBytes = body.ToArray();
+        var    req = (HttpWebRequest)WebRequest.Create("https://api.openai.com/v1/audio/transcriptions");
+        req.Method        = "POST";
+        req.ContentType   = "multipart/form-data; boundary=" + boundary;
+        req.Headers.Add("Authorization", "Bearer " + voiceApiKey);
+        req.ContentLength = bodyBytes.Length;
+        req.Timeout       = 15000;
+        using (var s = req.GetRequestStream()) s.Write(bodyBytes, 0, bodyBytes.Length);
+
+        using (var resp = (HttpWebResponse)req.GetResponse())
+        using (var sr   = new StreamReader(resp.GetResponseStream()))
+        {
+            var raw  = sr.ReadToEnd();
+            var dict = json.Deserialize<Dictionary<string, object>>(raw);
+            if (!dict.ContainsKey("text")) return "";
+            var text = dict["text"].ToString().Trim();
+            if (string.IsNullOrEmpty(text)) return "";
+
+            // Filter hallucinations via no_speech_prob
+            if (dict.ContainsKey("segments"))
+            {
+                var segs = dict["segments"] as System.Collections.ArrayList;
+                if (segs != null && segs.Count > 0)
+                {
+                    double total = 0;
+                    foreach (Dictionary<string, object> seg in segs)
+                        if (seg.ContainsKey("no_speech_prob"))
+                            total += Convert.ToDouble(seg["no_speech_prob"]);
+                    if (total / segs.Count > 0.4) return "";
+                }
+            }
+            return text;
+        }
+    }
+
+    static bool IsWhisperNoise(string text)
+    {
+        if (text.Count(char.IsLetter) < 3) return true;
+
+        string lower = text.ToLowerInvariant().Trim('.', '!', '?', ' ');
+        foreach (string h in new[] { "thank you","thanks","bye","goodbye","see you","you","okay","ok",
+            "subtitles by the amara.org community","beep","silence","uh","um","hmm","mm","ah","oh" })
+            if (lower == h || lower.StartsWith("thank you from")) return true;
+        return false;
     }
 
     static byte[] ToWavBytes(short[] samples)
@@ -1569,7 +2042,15 @@ static class ClaudePusher
 
     public static void Speak(string text, string voice = null)
     {
-        if (!ttsSem.Wait(35000)) { LogVoice("[TTS] busy, phrase skipped"); return; }
+        // Never over the user: the microphone would lose what is being said
+        for (var waited = Stopwatch.StartNew(); ;)
+        {
+            while (UserTalking() && waited.ElapsedMilliseconds < 120000) Thread.Sleep(50);
+            if (!ttsSem.Wait(35000)) { LogVoice("[TTS] busy, phrase skipped"); return; }
+            if (!UserTalking()) break;
+            ttsSem.Release();
+            if (waited.ElapsedMilliseconds >= 120000) { LogVoice("[TTS] user is talking, phrase skipped"); return; }
+        }
         var sw = Stopwatch.StartNew();
         string speakVoice = voice ?? ttsVoice;
         lock (ttsEchoRms) ttsEchoRms.Clear();
@@ -2049,11 +2530,11 @@ static class ClaudePusher
                                 if (string.IsNullOrEmpty(t)) continue;
                                 if (t.Equals("pause", StringComparison.OrdinalIgnoreCase))
                                 {
-                                    if (micActive) { micActive = false; StopMic(); UpdateTrayText(GetTrayText()); }
+                                    SetMic(false);
                                 }
                                 else if (t.Equals("resume", StringComparison.OrdinalIgnoreCase))
                                 {
-                                    if (!micActive) { micActive = true; StartMic(); UpdateTrayText(GetTrayText()); new Thread(() => Speak("Mic on.")) { IsBackground = true }.Start(); }
+                                    if (!micActive && SetMic(true)) new Thread(() => Speak("Mic on.")) { IsBackground = true }.Start();
                                 }
                                 else
                                 {
@@ -2073,13 +2554,10 @@ static class ClaudePusher
     {
         StartVoicePipeServer();
         voicePipeStarted = true;
+        PrepareLocalStt();
+        new Thread(LiveLoop) { IsBackground = true }.Start();
         // Otherwise the mic starts paused; user enables it via tray or "[V] включи микрофон"
-        if (micOnStart)
-        {
-            micActive = true;
-            StartMic();
-            UpdateTrayText(GetTrayText());
-        }
+        if (micOnStart) SetMic(true);
     }
 
     public static void ApplyVoiceChange()
@@ -2090,7 +2568,7 @@ static class ClaudePusher
         }
         else
         {
-            if (micActive) { micActive = false; StopMic(); }
+            SetMic(false);
             UpdateTrayText(GetTrayText());
         }
     }
@@ -2228,6 +2706,14 @@ static class ClaudePusher
             tray.Text = t;
     }
 
+    // A Windows notification; the tray icon and the work of the program are not affected
+    static void ShowError(string title, string text)
+    {
+        Action show = () => { if (tray != null) tray.ShowBalloonTip(5000, title, text, ToolTipIcon.Error); };
+        if (uiCtx != null && uiCtx.IsHandleCreated) uiCtx.BeginInvoke(show);
+        else show();
+    }
+
     static void RebuildTrayMenu(ContextMenu menu)
     {
         menu.MenuItems.Clear();
@@ -2286,17 +2772,13 @@ static class ClaudePusher
             foreach (var pair in windows)
             {
                 var  hwnd = pair.Key;
-                bool disabled;
-                lock (winLock) disabled = disabledWindows.Contains(hwnd);
                 string label = pair.Value.Length > 48 ? pair.Value.Substring(0, 45) + "..." : pair.Value;
-                var item = new MenuItem(label) { Checked = !disabled };
+                var item = new MenuItem(label) { OwnerDraw = true };
+                item.MeasureItem += MenuChecks.Measure;
+                item.DrawItem    += MenuChecks.Draw;
+                // A click on the name switches to the session; its check box is handled by MenuChecks
                 item.Click += (s, e) =>
                 {
-                    lock (winLock)
-                    {
-                        if (disabledWindows.Contains(hwnd)) disabledWindows.Remove(hwnd);
-                        else disabledWindows.Add(hwnd);
-                    }
                     ShowWindow(hwnd, SW_RESTORE);
                     SetForegroundWindow(hwnd);
                 };
@@ -2476,6 +2958,179 @@ static class ClaudePusher
 
     #endregion
 
+    #region Check boxes in the tray menu
+
+    // The check box of a session turns it on and off without closing the menu or leaving the current window.
+    // Menus have no such items: they are drawn here, and a message hook takes the clicks on the box before the menu.
+    static class MenuChecks
+    {
+        delegate IntPtr HookProc(int code, IntPtr wParam, IntPtr lParam);
+        [StructLayout(LayoutKind.Sequential)] struct POINT { public int X, Y; }
+        [StructLayout(LayoutKind.Sequential)] struct RECT  { public int Left, Top, Right, Bottom; }
+        [StructLayout(LayoutKind.Sequential)] struct MSG   { public IntPtr Hwnd; public uint Message; public IntPtr WParam, LParam; public uint Time; public POINT Point; }
+
+        [DllImport("user32.dll")]   static extern IntPtr SetWindowsHookEx(int id, HookProc proc, IntPtr module, uint thread);
+        [DllImport("user32.dll")]   static extern bool   UnhookWindowsHookEx(IntPtr hook);
+        [DllImport("user32.dll")]   static extern IntPtr CallNextHookEx(IntPtr hook, int code, IntPtr wParam, IntPtr lParam);
+        [DllImport("kernel32.dll")] static extern uint   GetCurrentThreadId();
+        [DllImport("user32.dll")]   static extern int    MenuItemFromPoint(IntPtr hwnd, IntPtr menu, POINT p);
+        [DllImport("user32.dll")]   static extern bool   GetMenuItemRect(IntPtr hwnd, IntPtr menu, uint item, out RECT r);
+        [DllImport("user32.dll")]   static extern IntPtr WindowFromPoint(POINT p);
+        [DllImport("user32.dll")]   static extern bool   ScreenToClient(IntPtr hwnd, ref POINT p);
+        [DllImport("user32.dll")]   static extern int    GetSystemMetrics(int index);
+
+        const int  WH_MSGFILTER = -1, MSGF_MENU = 2, SM_CXMENUCHECK = 71;
+        const uint WM_MOUSEMOVE = 0x0200, WM_LBUTTONDOWN = 0x0201, WM_LBUTTONUP = 0x0202, WM_LBUTTONDBLCLK = 0x0203;
+
+        static readonly HookProc proc = OnMessage;   // kept: the hook does not hold it
+        static IntPtr hook;
+        static ContextMenu menu;
+        static int rowUnderMouse = -1;               // session the mouse is on
+        static int boxUnderMouse = -1;               // the same if it is on the check box
+
+        // When the menu opens, after its items are made
+        public static void Start(ContextMenu m)
+        {
+            Stop();
+            menu = m;
+            hook = SetWindowsHookEx(WH_MSGFILTER, proc, IntPtr.Zero, GetCurrentThreadId());
+        }
+
+        public static void Stop()
+        {
+            if (hook != IntPtr.Zero) UnhookWindowsHookEx(hook);
+            hook = IntPtr.Zero;
+            menu = null;
+            rowUnderMouse = boxUnderMouse = -1;
+        }
+
+        #region Drawing
+
+        static float Scale { get { return GetSystemMetrics(SM_CXMENUCHECK) / 15f; } }
+
+        // Width of the part with the check box; the name starts after it
+        static int BoxPart { get { return (int)(30 * Scale); } }
+
+        public static void Measure(object sender, MeasureItemEventArgs e)
+        {
+            var size = TextRenderer.MeasureText(e.Graphics, ((MenuItem)sender).Text, SystemInformation.MenuFont);
+            e.ItemWidth  = BoxPart + size.Width + (int)(8 * Scale);
+            e.ItemHeight = Math.Max(size.Height, (int)(15 * Scale)) + (int)(8 * Scale);
+        }
+
+        public static void Draw(object sender, DrawItemEventArgs e)
+        {
+            Draw(e.Graphics, (MenuItem)sender, e.Bounds, (e.State & DrawItemState.Selected) != 0);
+        }
+
+        // To memory first, so that the row changes on the screen at once
+        static void Draw(Graphics target, MenuItem item, Rectangle bounds, bool selected)
+        {
+            using (var buffer = BufferedGraphicsManager.Current.Allocate(target, bounds))
+            {
+                DrawRow(buffer.Graphics, item, bounds, selected);
+                buffer.Render();
+            }
+        }
+
+        static void DrawRow(Graphics g, MenuItem item, Rectangle bounds, bool selected)
+        {
+            bool on       = IsEnabledWindow((IntPtr)item.Tag);
+            bool onBox    = selected && item.Index == boxUnderMouse;
+            var  blue     = SystemInformation.HighContrast ? SystemColors.Highlight : Color.FromArgb(0, 103, 192);
+            float k       = Scale;
+
+            g.FillRectangle(SystemBrushes.Menu, bounds);
+
+            // the name lights up only when a click would switch to the session
+            var name = new Rectangle(bounds.X + BoxPart, bounds.Y, bounds.Width - BoxPart, bounds.Height);
+            bool lit = selected && !onBox;
+            if (lit)
+                using (var back = new SolidBrush(SystemInformation.HighContrast ? SystemColors.Highlight : Color.FromArgb(145, 201, 247)))
+                    g.FillRectangle(back, name);
+            name.X += (int)(4 * k);
+            TextRenderer.DrawText(g, item.Text, SystemInformation.MenuFont, name,
+                lit && SystemInformation.HighContrast ? SystemColors.HighlightText : SystemColors.MenuText,
+                TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine | TextFormatFlags.NoPrefix |
+                TextFormatFlags.PreserveGraphicsTranslateTransform);   // the buffer starts at the row
+
+            g.SmoothingMode = SmoothingMode.AntiAlias;
+            float x = bounds.X + 7 * k, y = bounds.Y + (bounds.Height - 14 * k) / 2;
+            using (var back = new SolidBrush(onBox ? Color.FromArgb(225, 240, 252) : SystemColors.Window)) g.FillRectangle(back, x, y, 14 * k, 14 * k);
+            using (var edge = new Pen(onBox ? blue : SystemColors.ControlDarkDark, 1.2f * k)) g.DrawRectangle(edge, x, y, 14 * k, 14 * k);
+            if (on)
+                using (var mark = new Pen(blue, 2.2f * k))
+                    g.DrawLines(mark, new[] { new PointF(x + 3 * k, y + 7.2f * k), new PointF(x + 6 * k, y + 10.4f * k), new PointF(x + 11.2f * k, y + 3.8f * k) });
+        }
+
+        #endregion
+
+        static IntPtr OnMessage(int code, IntPtr wParam, IntPtr lParam)
+        {
+            try
+            {
+                if (code == MSGF_MENU && menu != null)
+                {
+                    var m = (MSG)Marshal.PtrToStructure(lParam, typeof(MSG));
+                    int row = RowAt(m.Point), box = row >= 0 && OnBox(m.Point, row) ? row : -1;
+                    if (m.Message == WM_MOUSEMOVE)
+                    {
+                        // from row to row the menu redraws both itself
+                        bool redraw = row >= 0 && row == rowUnderMouse && box != boxUnderMouse;
+                        rowUnderMouse = row;
+                        boxUnderMouse = box;
+                        if (redraw) Redraw(m.Point, row);
+                    }
+                    if (box >= 0 && (m.Message == WM_LBUTTONDOWN || m.Message == WM_LBUTTONUP || m.Message == WM_LBUTTONDBLCLK))
+                    {
+                        if (m.Message == WM_LBUTTONUP)
+                        {
+                            Toggle((IntPtr)menu.MenuItems[box].Tag);
+                            Redraw(m.Point, box);
+                        }
+                        return (IntPtr)1;
+                    }
+                }
+            }
+            catch { }
+            return CallNextHookEx(hook, code, wParam, lParam);
+        }
+
+        // Index of the session at the point of the screen, or -1
+        static int RowAt(POINT p)
+        {
+            int i = MenuItemFromPoint(IntPtr.Zero, menu.Handle, p);
+            return i >= 0 && i < menu.MenuItems.Count && menu.MenuItems[i].Tag is IntPtr ? i : -1;
+        }
+
+        static bool OnBox(POINT p, int row)
+        {
+            RECT r;
+            return GetMenuItemRect(IntPtr.Zero, menu.Handle, (uint)row, out r) && p.X < r.Left + BoxPart;
+        }
+
+        // Draws the row the mouse is on. Not by InvalidateRect: for any part of a menu Windows draws all of it again,
+        // and the other rows flicker. p: a point on the row
+        static void Redraw(POINT p, int row)
+        {
+            RECT r;
+            if (!GetMenuItemRect(IntPtr.Zero, menu.Handle, (uint)row, out r)) return;
+            IntPtr window = WindowFromPoint(p);
+            var corner = new POINT { X = r.Left, Y = r.Top };
+            ScreenToClient(window, ref corner);
+            using (var g = Graphics.FromHwnd(window))
+                Draw(g, menu.MenuItems[row], new Rectangle(corner.X, corner.Y, r.Right - r.Left, r.Bottom - r.Top), true);
+        }
+
+        static void Toggle(IntPtr hwnd)
+        {
+            lock (winLock)
+                if (!disabledWindows.Remove(hwnd)) disabledWindows.Add(hwnd);
+        }
+    }
+
+    #endregion
+
     #region ClipboardListenerForm
 
     class ClipboardListenerForm : Form
@@ -2584,8 +3239,8 @@ static class ClaudePusher
                 tray.Icon = SystemIcons.Application;
 
             var menu = new ContextMenu();
-            menu.Popup += (ms, me) => { RebuildTrayMenu(menu); MenuTip.Start(menu); };
-            menu.Collapse += (ms, me) => MenuTip.Stop();
+            menu.Popup += (ms, me) => { RebuildTrayMenu(menu); MenuTip.Start(menu); MenuChecks.Start(menu); };
+            menu.Collapse += (ms, me) => { MenuTip.Stop(); MenuChecks.Stop(); };
             tray.ContextMenu  = menu;
             tray.DoubleClick += (ts, te) =>
             {
@@ -2620,7 +3275,9 @@ static class ClaudePusher
 
         Application.Run(uiForm);
 
-        if (enableVoice && micActive) StopMic();
+        var m = mic;
+        SetMic(false);
+        if (m != null) m.Wait(1000);
         tray.Visible = false;
         instanceMutex.ReleaseMutex();
     }

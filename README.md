@@ -24,9 +24,9 @@ Unlike similar projects ([claude-code-telegram](https://github.com/RichardAtCT/c
 Right-click the tray icon to access:
 
 - **Start with Windows** — toggle autostart (reads/writes the registry)
-- **Window list** — every Claude Code window found is listed with a checkbox;
-  checked = injection enabled, unchecked = skipped. Clicking a window item also
-  brings that window to the foreground so you can identify which session it is.
+- **Window list** — every Claude Code window found is listed with a check box;
+  checked = injection enabled, unchecked = skipped. A click on the box only changes it: the menu
+  stays open and the focus stays where it was. A click on the name switches to that window.
 - **Encoding** — submenu to select the ANSI code page used for `WM_CHAR` injection
   (CP1251 Cyrillic by default). Selection is saved to `config.json` automatically.
 - **Exit**
@@ -71,21 +71,15 @@ The runtime config file (`config.json`) lives next to the executable — no AppD
 
 ### 3. Compile
 
-```
-C:\Windows\Microsoft.NET\Framework64\v4.0.30319\csc.exe ^
-  /target:winexe ^
-  /r:System.Web.Extensions.dll ^
-  /r:System.Windows.Forms.dll ^
-  /r:System.Drawing.dll ^
-  /win32icon:claude_icon.ico ^
-  /out:ClaudePusher.exe ^
-  ClaudePusher.cs
-```
-
-Or run `compile.ps1`:
 ```powershell
 powershell -ExecutionPolicy Bypass -File compile.ps1
 ```
+
+`compile.ps1` needs the C# compiler of Visual Studio 2022 and two folders next to this one:
+
+- `TinyAsr.NET` - a clone of [TinyAsr.NET](https://github.com/sensboston/TinyAsr.NET) with
+  `en-ru-uk.tzf.gz` and `silero_vad.onnx.gz` in its `models` folder; both are built into the exe
+- `VoicePusher\mp3sharp_src` - the sources of [MP3Sharp](https://github.com/ZaneDubya/MP3Sharp)
 
 ### 4. Run
 
@@ -99,6 +93,31 @@ Optional: add to Windows startup via tray menu, or from command line:
 ```
 ClaudePusher.exe --autostart
 ```
+
+## Voice (optional)
+
+With **Enable Voice** on, ClaudePusher listens to the microphone and injects what you say as `[V] <text>`.
+Settings → Voice selects how speech is recognized:
+
+- **Local (offline)**, the default: [TinyAsr.NET](https://github.com/sensboston/TinyAsr.NET), built into the exe.
+  Russian and English; no API key, and the audio never leaves the computer.
+- **OpenAI Whisper**: the audio of each phrase is sent to OpenAI; needs an API key.
+
+If there is no microphone to turn on, a Windows notification says so and the microphone stays off.
+
+If local recognition fails, the error is shown in the tray tooltip; nothing is sent to OpenAI instead.
+With the language on **Auto**, Russian and English are told apart for each piece of speech between pauses.
+A single short word can be taken for the wrong language; choose the language if you speak only one.
+
+With **Type words while I speak** on (local recognition only), words appear in the input line a few seconds after they
+are said, and the line is sent when you stop. They go to one session, the active window if it is one of them; the
+other enabled sessions get the finished phrase. Do not type in that window while speaking: the texts would mix.
+
+In `config.json` this is `voice.stt_engine` (`local` or `whisper`), `voice.language` (empty, `ru` or `en`) and
+`voice.live_typing`.
+
+Text is typed into the console one character at a time. If characters ever get lost, raise **Typing delay** in
+Settings → General (`general.typing_delay_ms`).
 
 ## Local notifications (optional)
 
@@ -215,4 +234,4 @@ ClaudePusher is not limited to Telegram. The injection mechanism (`WM_CHAR` via 
 
 ## License
 
-MIT
+MIT. The speech model and libraries inside the exe have their own licenses: [THIRD-PARTY-NOTICES.md](THIRD-PARTY-NOTICES.md).
