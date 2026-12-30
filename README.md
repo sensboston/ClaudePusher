@@ -79,6 +79,8 @@ powershell -ExecutionPolicy Bypass -File compile.ps1
 
 - `TinyAsr.NET` - a clone of [TinyAsr.NET](https://github.com/sensboston/TinyAsr.NET) with
   `en-ru-uk.tzf.gz` and `silero_vad.onnx.gz` in its `models` folder; both are built into the exe
+- System.Numerics.Vectors 4.5.0 in the NuGet cache, also built into the exe:
+  `dotnet build ..\TinyAsr.NET\src\TinyAsr.NET -p:VectorT=true` downloads it
 - `VoicePusher\mp3sharp_src` - the sources of [MP3Sharp](https://github.com/ZaneDubya/MP3Sharp)
 
 ### 4. Run

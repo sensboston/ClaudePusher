@@ -1,4 +1,4 @@
-// ClaudePusher 2.6 — unified Telegram + Voice interface for Claude Code.
+// ClaudePusher 2.6.1 — unified Telegram + Voice interface for Claude Code.
 //
 // Modules:
 //   Notify:   127.0.0.1 endpoint: a trusted local program raises an event code, a fixed line is injected
@@ -31,8 +31,8 @@ using System.Windows.Forms;
 using Microsoft.Win32;
 using MP3Sharp;
 
-[assembly: AssemblyVersion("2.6.0.0")]
-[assembly: AssemblyFileVersion("2.6.0.0")]
+[assembly: AssemblyVersion("2.6.1.0")]
+[assembly: AssemblyFileVersion("2.6.1.0")]
 [assembly: AssemblyProduct("ClaudePusher")]
 [assembly: AssemblyDescription("Telegram + Voice interface for Claude Code")]
 [assembly: AssemblyCopyright("(c) 2026 sensboston")]
@@ -1618,9 +1618,12 @@ static class ClaudePusher
                 {
                     audioBuf.AddRange(chunk);
                     silentAccum += chunkSec;
+                    if (drafting != null) drafting.Cancel();
+                    drafting = null;
                     if (silentAccum >= silenceSec)
                     {
                         var audio   = audioBuf.ToArray();
+                        int voiced  = audio.Length - (int)(silentAccum * SAMPLE_RATE + 0.5f);
                         audioBuf.Clear();
                         silentAccum = 0f;
                         isRecording = false;
@@ -1633,7 +1636,7 @@ static class ClaudePusher
                             LogVoice(string.Format("[SPEECH] {0:F1} s, peak {1:F4}", dur, segmentPeak));
                             int number = segment;
                             Interlocked.Increment(ref finalsPending);
-                            new Thread(() => Transcribe(audio, number)) { IsBackground = true }.Start();
+                            new Thread(() => Transcribe(audio, voiced, number)) { IsBackground = true }.Start();
                         }
                     }
                 }
@@ -1653,7 +1656,7 @@ static class ClaudePusher
 
     #region Voice module — STT
 
-    static void Transcribe(short[] audio, int number)
+    static void Transcribe(short[] audio, int voiced, int number)
     {
         UpdateTrayText("CP | transcribing...");
         LivePhrase phrase = null;
@@ -1661,7 +1664,7 @@ static class ClaudePusher
         {
             bool local = localStt;
             var  sw    = Stopwatch.StartNew();
-            string text = local ? TranscribeLocal(audio, number, out phrase) : TranscribeWhisper(audio);
+            string text = local ? TranscribeLocal(audio, voiced, number, out phrase) : TranscribeWhisper(audio);
             LogVoice(string.Format("[STT] {0}, {1} ms{2}", local ? "local" : "whisper", sw.ElapsedMilliseconds, text == "" ? ", no text" : ""));
             if (text == "" || (local ? IsLocalNoise(text) : IsWhisperNoise(text))) return;
 
@@ -1721,6 +1724,13 @@ static class ClaudePusher
         return recognizer;
     }
 
+    // System.Numerics.Vectors.dll is inside the exe
+    static void ResolveVectors()
+    {
+        AppDomain.CurrentDomain.AssemblyResolve += (s, e) =>
+            e.Name.StartsWith("System.Numerics.Vectors,") ? Assembly.Load(ReadResource("vectors")) : null;
+    }
+
     static byte[] ReadResource(string name)
     {
         using (var s = Assembly.GetExecutingAssembly().GetManifestResourceStream(name))
@@ -1734,12 +1744,14 @@ static class ClaudePusher
         }
     }
 
-    static string TranscribeLocal(short[] audio, int number, out LivePhrase phrase)
+    // voiced: samples up to the pause that ended the phrase
+    static string TranscribeLocal(short[] audio, int voiced, int number, out LivePhrase phrase)
     {
         lock (recognizerLock)
         {
             phrase = live != null && live.Number == number ? live : new LivePhrase(GetRecognizer(), number);
             if (phrase == live) live = null;
+            if (phrase.Guess != null && phrase.Guessed >= voiced) return phrase.Guess;
             phrase.Push(audio, phrase.Samples, audio.Length - phrase.Samples);
             return phrase.Finish();
         }
@@ -1760,6 +1772,7 @@ static class ClaudePusher
     const double LIVE_PERIOD  = 1.0;    // seconds between drafts
 
     static LivePhrase live;             // the phrase being spoken; guarded by recognizerLock
+    static CancellationTokenSource drafting;    // stops the draft being made; guarded by audioLock
     static LivePhrase typing;           // the one with unsent text in a console; guarded by injectLock
 
     // Recognition of one phrase while it is being recorded. Finished sentences are final;
@@ -1769,6 +1782,8 @@ static class ClaudePusher
         public readonly int Number;
         public int    Samples;          // of the recording taken so far
         public string Typed = "";       // what is in the input line of Window now
+        public string Guess;            // the final text if the phrase ends with the pause at sample Guessed
+        public int    Guessed;
         public IntPtr Window;
 
         readonly TinyAsr.Recognizer    recognizer;
@@ -1808,17 +1823,36 @@ static class ClaudePusher
         }
 
         // The words that are not likely to change: the final ones and those two drafts in a row agree on, but the last
-        public string Stable()
+        public string Stable(CancellationToken cancel)
         {
             ReadFinal();
             var x = new float[LEAD_SILENCE + audio.Count - open];
             audio.CopyTo(open, x, LEAD_SILENCE, audio.Count - open);
-            string rest = recognizer.Transcribe(x, among, 1);
-            var now = words.Concat(rest.Split(new[] { ' ' }, StringSplitOptions.RemoveEmptyEntries)).ToArray();
+            var t = new TinyAsr.Transcription(recognizer, among, 1) { Cancellation = cancel };
+            t.Push(x, 0, x.Length);
+            t.Finish();
+            return Agreed(t);
+        }
+
+        string Agreed(TinyAsr.Transcription rest)
+        {
+            var now = words.Concat(rest.ReadAll().Select(w => w.Text)).ToArray();
             int same = 0;
             while (same < now.Length - 1 && same < draft.Length && now[same] == draft[same]) same++;
             draft = now;
             return string.Join(" ", now.Take(Math.Max(same, words.Count)));
+        }
+
+        // Prepares the final text in case nothing more is said; otherwise it was one more draft
+        public string TryFinish()
+        {
+            ReadFinal();
+            var rest = transcription.Copy();
+            rest.Finish();
+            string text = Agreed(rest);
+            Guess   = string.Join(" ", draft);
+            Guessed = Samples;
+            return text;
         }
 
         public string Finish()
@@ -1835,11 +1869,14 @@ static class ClaudePusher
         double next = 0;
         while (true)
         {
-            Thread.Sleep(100);
+            Thread.Sleep(50);
             try
             {
-                bool on = localStt && liveTyping && micActive;
-                if (on && (clock.Elapsed.TotalSeconds < next || finalsPending > 0)) continue;
+                bool on = localStt && micActive;
+                if (on && finalsPending > 0) continue;
+                bool pause;
+                lock (audioLock) pause = isRecording && silentAccum > 0;
+                if (on && !pause && (!liveTyping || clock.Elapsed.TotalSeconds < next)) continue;
                 lock (recognizerLock)
                 {
                     if (!on)
@@ -1848,7 +1885,7 @@ static class ClaudePusher
                         continue;
                     }
                     double start = clock.Elapsed.TotalSeconds;
-                    if (!Draft()) continue;
+                    if (!Draft(pause)) continue;
                     double cost = clock.Elapsed.TotalSeconds - start;
                     next = start + Math.Max(LIVE_PERIOD, cost * 1.3);   // leaves the processor some rest
                 }
@@ -1861,32 +1898,42 @@ static class ClaudePusher
         }
     }
 
-    // One draft of the phrase being spoken; false: nothing new to recognize
-    static bool Draft()
+    // One draft of the phrase being spoken; false: nothing new to recognize.
+    // pause: the speaker is silent. If that is the end, the final text will be ready by the time the pause is long enough
+    static bool Draft(bool pause)
     {
         var r = GetRecognizer();      // before the lock: loading must not hold up the microphone
         short[] fresh;
         LivePhrase old = null;
+        var cancel = new CancellationTokenSource();
         lock (audioLock)
         {
             if (!isRecording || finalsPending > 0) return false;
-            if (silentAccum > 0) return false;    // perhaps the end: a draft now would only delay the final text
+            if (silentAccum > 0 != pause) return false;
             if (minSpeechRms > 0 && segmentPeak < minSpeechRms) return false;   // may be somebody in another room
             int taken = live != null && live.Number == segment ? live.Samples : 0;
-            if (audioBuf.Count - taken < SAMPLE_RATE / 2 || audioBuf.Count < SAMPLE_RATE) return false;
+            if (pause)
+            {
+                if (live != null && live.Number == segment && live.Guess != null
+                    && live.Guessed >= audioBuf.Count - (int)(silentAccum * SAMPLE_RATE + 0.5f)) return false;     // done for this pause
+            }
+            else if (audioBuf.Count - taken < SAMPLE_RATE / 2 || audioBuf.Count < SAMPLE_RATE) return false;
             if (live == null || live.Number != segment)
             {
                 old  = live;
                 live = null;
             }
             fresh = audioBuf.GetRange(taken, audioBuf.Count - taken).ToArray();
+            if (!pause) drafting = cancel;
             if (live == null) live = new LivePhrase(r, segment);
         }
         if (old != null) lock (injectLock) EraseLive(old);
 
         live.Push(fresh, 0, fresh.Length);
-        string text = live.Stable();
-        if (text == "" || IsLocalNoise(text) || IsTtsEcho(text)) return true;
+        string text;
+        try { text = pause ? live.TryFinish() : live.Stable(cancel.Token); }
+        catch (OperationCanceledException) { return false; }    // a pause: the final text is more urgent
+        if (!liveTyping || text == "" || IsLocalNoise(text) || IsTtsEcho(text)) return true;
 
         lock (injectLock)
         {
@@ -3191,6 +3238,7 @@ static class ClaudePusher
     static void Main()
     {
         try { SetProcessDpiAwareness(1); } catch { }
+        ResolveVectors();
 
         Application.EnableVisualStyles();
         Application.SetCompatibleTextRenderingDefault(false);

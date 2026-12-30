@@ -9,7 +9,10 @@ $ico = Join-Path $PSScriptRoot "claude_icon.ico"
 
 $model = Join-Path $asr "models\en-ru-uk.tzf.gz"
 $vad   = Join-Path $asr "models\silero_vad.onnx.gz"
-foreach ($f in $mp3, $model, $vad)
+# twice as fast recognition; fetched by: dotnet build ..\TinyAsr.NET\src\TinyAsr.NET -p:VectorT=true
+$nuget = (dotnet nuget locals global-packages -l) -replace '^.*?:\s*', ''
+$vec   = Join-Path $nuget "system.numerics.vectors\4.5.0\lib\net46\System.Numerics.Vectors.dll"
+foreach ($f in $mp3, $model, $vad, $vec)
 {
     if (-not (Test-Path $f)) { Write-Host "FAILED: $f not found" -ForegroundColor Red; exit 1 }
 }
@@ -22,15 +25,17 @@ $mp3src = Get-ChildItem -Path $mp3 -Recurse -Filter "*.cs" |
 
 $asrsrc = Get-ChildItem -Path (Join-Path $asr "src\TinyAsr.NET") -Filter "*.cs" | ForEach-Object { $_.FullName }
 
-$result = & $csc /target:winexe /langversion:latest /unsafe /optimize+ `
+$result = & $csc /target:winexe /langversion:latest /unsafe /optimize+ /define:TINYASR_VECTOR_T `
     /r:"$fw\System.dll" `
     /r:"$fw\System.Core.dll" `
     /r:"$fw\System.Windows.Forms.dll" `
     /r:"$fw\System.Drawing.dll" `
     /r:"$fw\System.Web.Extensions.dll" `
     /r:"$fw\System.Numerics.dll" `
+    /r:"$vec" `
     /resource:"$model,stt_model" `
     /resource:"$vad,stt_vad" `
+    /resource:"$vec,vectors" `
     /win32icon:$ico `
     /out:$out $src @mp3src @asrsrc 2>&1
 
