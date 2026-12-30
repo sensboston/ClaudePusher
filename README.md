@@ -6,7 +6,7 @@ Push external notifications into a running [Claude Code](https://claude.ai/code)
 
 ClaudePusher is a lightweight Windows tray app that monitors a Telegram bot for incoming messages and silently injects them into an active Claude Code terminal using the Windows `PostMessage` API (`WM_CHAR`). Claude Code receives the text as if you typed it, and sends replies back via a named pipe.
 
-Supports text messages, photos, and file attachments. No server. No API middleware. No Linux/tmux dependency. Just .NET 4.8 and a Telegram bot token.
+Supports text messages, photos, and file attachments, and gives Claude Code [screenshots and pictures](#screenshots-and-pictures) in two clicks. No server. No API middleware. No Linux/tmux dependency. Just .NET 4.8 and a Telegram bot token.
 
 ## How it works
 
@@ -27,11 +27,23 @@ Right-click the tray icon to access:
 - **Window list** — every Claude Code window found is listed with a check box;
   checked = injection enabled, unchecked = skipped. A click on the box only changes it: the menu
   stays open and the focus stays where it was. A click on the name switches to that window.
+- **Send Screenshot** — sends the picture from the clipboard, see [below](#screenshots-and-pictures)
 - **Encoding** — submenu to select the ANSI code page used for `WM_CHAR` injection
   (CP1251 Cyrillic by default). Selection is saved to `config.json` automatically.
 - **Exit**
 
 Multiple Claude Code sessions are supported simultaneously.
+
+## Screenshots and pictures
+
+A console takes only text, so showing Claude Code a picture usually means saving it and typing its path. Two easier ways:
+
+- **From this computer**: take a screenshot (`PrtScr`, `Win+Shift+S`) or copy any picture, then choose
+  **Send Screenshot** in the tray menu. The menu item is there when Telegram is enabled.
+- **From the phone**: send a photo or a file to the bot, with a caption if you like.
+
+ClaudePusher saves the picture to `inbox_media/` and types `[photo: <path>]` into every session checked in the tray menu;
+Claude Code opens the file by itself.
 
 ## Requirements
 
